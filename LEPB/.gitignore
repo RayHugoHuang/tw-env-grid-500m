@@ -1,0 +1,5 @@
+raw/
+output/
+*.h5
+__pycache__/
+*.pyc

@@ -1,0 +1,14 @@
+# Python & IDE
+__pycache__/
+*.py[cod]
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Large binary & archive artifacts
+*.h5
+*.parquet
+*.zip
+*.mp4
+*.dbf
+*.grd

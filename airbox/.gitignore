@@ -1,0 +1,7 @@
+raw/
+output/
+*.zip
+*.h5
+*.mp4
+__pycache__/
+*.pyc
