@@ -1,0 +1,11 @@
+.vscode/
+*.h5
+*.parquet
+*.zip
+*.dbf
+*.grd
+*.mp4
+output/csv/
+output/openmeteo_cache/
+__pycache__/
+*.pyc

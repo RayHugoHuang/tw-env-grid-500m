@@ -1,0 +1,8 @@
+numpy
+pandas
+shapely
+pyproj
+h5py
+matplotlib
+cartopy
+geopandas

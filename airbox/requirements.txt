@@ -1,0 +1,8 @@
+numpy
+pandas
+h5py
+tqdm
+matplotlib
+cartopy
+imageio
+imageio-ffmpeg

@@ -1,0 +1,4 @@
+-r CWA/requirements.txt
+-r airbox/requirements.txt
+-r LEPB/requirements.txt
+-r static/requirements.txt
