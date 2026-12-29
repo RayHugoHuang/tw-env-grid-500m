@@ -27,6 +27,7 @@ class VisConfig:
     show_stations: bool = False                                                      # True to overlay station dots
 
 CONFIG = VisConfig()
+# (channel, panel_title, colormap, symmetric_zero_scale)
 PANEL_SPECS: Tuple[Tuple[str, str, str, bool], ...] = (
     ("Tx", "Air Temperature (°C)", "RdYlBu_r", False),
     ("RH", "Relative Humidity (%)", "YlGnBu", False),
@@ -38,65 +39,23 @@ PANEL_SPECS: Tuple[Tuple[str, str, str, bool], ...] = (
     ("GloblRad", "Global Solar Radiation (MJ/m²)", "inferno", False),
 )
 
-def resolve_time_index(hf: h5py.File, target_ts: Optional[str]) -> Tuple[int, str]:
-    """Find the requested timestamp index, or default to the first written timestep."""
-    ts_list = [t.decode("ascii") for t in hf["timestamps"][:]]
-    written = hf["written"][:]
-    if target_ts is not None:
-        norm = pd.Timestamp(target_ts).strftime("%Y-%m-%dT%H:%M:%S")
-        assert norm in ts_list, f"Timestamp {norm} not found in HDF5"
-        idx = ts_list.index(norm)
-        assert written[idx], f"Timestamp {norm} has not been written yet in HDF5"
-        return idx, norm
-
-    written_idx = np.flatnonzero(written)
-    assert len(written_idx) > 0, "No written timesteps found in HDF5"
-    idx = int(written_idx[0])
-    return idx, ts_list[idx]
-
-def load_overlay_stations(meta_path: Optional[Path], extent: Tuple[float, float, float, float]) -> Optional[pd.DataFrame]:
-    """Load station coordinates within the plotted geographic extent if available."""
-    if meta_path is None or not meta_path.exists():
-        return None
-    df = pd.read_parquet(meta_path, columns=["lon", "lat"]).dropna()
-    lon_min, lon_max, lat_min, lat_max = extent
-    mask = (df["lon"] >= lon_min) & (df["lon"] <= lon_max) & (df["lat"] >= lat_min) & (df["lat"] <= lat_max)
-    return df.loc[mask]
-
-def plot_panel(ax: plt.Axes, arr: np.ndarray, title: str, cmap: str, extent: Tuple[float, float, float, float],
-                proj: ccrs.CRS, symmetric: bool, stations: Optional[pd.DataFrame], origin: str = "lower",
-                show_xlabel: bool = False, show_ylabel: bool = False) -> None:
-    """Render one 2D grid channel with Taiwan 10m coastline and colorbar."""
-    lon_min, lon_max, lat_min, lat_max = extent
-    ax.set_extent(extent, crs=proj)
-    ax.set_facecolor("#f0f2f5")
-    kwargs = {"origin": origin, "extent": extent, "transform": proj, "cmap": cmap}
-    if symmetric and np.isfinite(arr).any():
-        vmax = float(np.nanmax(np.abs(arr)))
-        if vmax > 0.0:
-            kwargs["vmin"], kwargs["vmax"] = -vmax, vmax
-
-    im = ax.imshow(arr, **kwargs)
-    ax.coastlines(resolution="10m", color="black", linewidth=0.8)
-    if stations is not None and not stations.empty:
-        ax.scatter(stations["lon"], stations["lat"], s=3, c="black", alpha=0.45, linewidths=0, transform=proj)
-    ax.set_title(title, fontsize=13)
-    ax.set_xticks(np.linspace(lon_min, lon_max, 5), crs=proj)
-    ax.set_yticks(np.linspace(lat_min, lat_max, 5), crs=proj)
-    fmt = mticker.FormatStrFormatter("%.1f")
-    ax.xaxis.set_major_formatter(fmt)
-    ax.yaxis.set_major_formatter(fmt)
-    if show_xlabel:
-        ax.set_xlabel("Lon (°E)", fontsize=14)
-    if show_ylabel:
-        ax.set_ylabel("Lat (°N)", fontsize=14)
-    ax.tick_params(labelsize=7)
-    plt.colorbar(im, ax=ax, fraction=0.06, aspect=40, pad=0.01)
-
 def run(cfg: VisConfig = CONFIG) -> Path:
     """Load one timestep from HDF5 and save a geographic preview PNG for available channels."""
     with h5py.File(cfg.h5_path, "r") as hf:
-        t_idx, ts_label = resolve_time_index(hf, cfg.timestamp)
+        ts_raw = hf["timestamps"][:]
+        written = hf["written"][:]
+        if cfg.timestamp is not None:
+            norm = pd.Timestamp(cfg.timestamp).strftime("%Y-%m-%dT%H:%M:%S")
+            matches = np.flatnonzero(ts_raw == norm.encode("ascii"))  # Vectorized bytes lookup
+            assert len(matches) > 0, f"Timestamp {norm} not found in HDF5"
+            t_idx, ts_label = int(matches[0]), norm
+            assert written[t_idx], f"Timestamp {norm} has not been written yet in HDF5"
+        else:
+            written_idx = np.flatnonzero(written)
+            assert len(written_idx) > 0, "No written timesteps found in HDF5"
+            t_idx = int(written_idx[0])
+            ts_label = ts_raw[t_idx].decode("ascii")
+
         channels = [c.decode("ascii") for c in hf["channels"][:]]
         lats = hf["lat"][:].astype(np.float32)
         lons = hf["lon"][:].astype(np.float32)
@@ -110,13 +69,25 @@ def run(cfg: VisConfig = CONFIG) -> Path:
     n_panels = len(active)
     nrows = 1 if n_panels <= 4 else 2
     ncols = int(np.ceil(n_panels / nrows))
-    origin = "lower" if lats[0] < lats[-1] else "upper"
-    extent = (float(lons.min()), float(lons.max()), float(lats.min()), float(lats.max()))
+    origin = "lower" if lats[0] < lats[-1] else "upper"  # Match S->N vs N->S latitude ordering
+    lon_min, lon_max, lat_min, lat_max = float(lons.min()), float(lons.max()), float(lats.min()), float(lats.max())
+    extent = (lon_min, lon_max, lat_min, lat_max)
     proj = ccrs.PlateCarree()
-    stations = load_overlay_stations(cfg.station_meta, extent) if cfg.show_stations else None
+    xticks, yticks = np.linspace(lon_min, lon_max, 5), np.linspace(lat_min, lat_max, 5)
+    fmt = mticker.FormatStrFormatter("%.1f")
 
-    fig, axes = plt.subplots(nrows, ncols, figsize=(3.3 * ncols, 5.2 * nrows), squeeze=False, subplot_kw={"projection": proj})
-    fig.suptitle(f"CWA CODiS Grid Preview | {ts_label} (UTC+8) | {frame.shape[1]}x{frame.shape[2]}", fontsize=18, fontweight="bold")
+    stations = None
+    if cfg.show_stations and cfg.station_meta is not None and cfg.station_meta.exists():
+        st_df = pd.read_parquet(cfg.station_meta, columns=["lon", "lat"]).dropna()
+        stations = st_df.loc[st_df["lon"].between(lon_min, lon_max) & st_df["lat"].between(lat_min, lat_max)]
+
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(3.3 * ncols, 5.2 * nrows), squeeze=False, subplot_kw={"projection": proj}
+    )
+    fig.suptitle(
+        f"CWA CODiS Grid Preview | {ts_label} (UTC+8) | {frame.shape[1]}x{frame.shape[2]}",
+        fontsize=18, fontweight="bold",
+    )
 
     step = max(1, cfg.quiver_step)
     lon_g, lat_g = np.meshgrid(lons[::step], lats[::step])
@@ -126,23 +97,36 @@ def run(cfg: VisConfig = CONFIG) -> Path:
         if k >= n_panels:
             ax.axis("off")
             continue
+
         ch, title, cmap, sym = active[k]
-        show_x = (r_i == nrows - 1) or (k + ncols >= n_panels)
+        arr = np.hypot(ch_map["U"], ch_map["V"]) if ch == "WIND" else ch_map[ch]  # (H, W) wind speed magnitude
+        kwargs = {"origin": origin, "extent": extent, "transform": proj, "cmap": cmap}
+        if sym and np.isfinite(arr).any() and (vmax := float(np.nanmax(np.abs(arr)))) > 0.0:  # Zero-centered scale
+            kwargs["vmin"], kwargs["vmax"] = -vmax, vmax
+
+        ax.set_extent(extent, crs=proj)
+        ax.set_facecolor("#f0f2f5")
+        im = ax.imshow(arr, **kwargs)
+        ax.coastlines(resolution="10m", color="black", linewidth=0.8)
         if ch == "WIND":
-            u_arr, v_arr = ch_map["U"], ch_map["V"]
-            plot_panel(
-                ax, np.hypot(u_arr, v_arr), title, cmap, extent, proj, False, None,
-                origin=origin, show_xlabel=show_x, show_ylabel=(c_i == 0),
-            )
             ax.quiver(
-                lon_g, lat_g, u_arr[::step, ::step], v_arr[::step, ::step],
+                lon_g, lat_g, ch_map["U"][::step, ::step], ch_map["V"][::step, ::step],
                 color="white", alpha=0.85, scale=80, transform=proj,
             )
-        else:
-            plot_panel(
-                ax, ch_map[ch], title, cmap, extent, proj, sym, stations,
-                origin=origin, show_xlabel=show_x, show_ylabel=(c_i == 0),
-            )
+        elif stations is not None and not stations.empty:
+            ax.scatter(stations["lon"], stations["lat"], s=3, c="black", alpha=0.45, linewidths=0, transform=proj)
+
+        ax.set_title(title, fontsize=13)
+        ax.set_xticks(xticks, crs=proj)
+        ax.set_yticks(yticks, crs=proj)
+        ax.xaxis.set_major_formatter(fmt)
+        ax.yaxis.set_major_formatter(fmt)
+        if r_i == nrows - 1 or k + ncols >= n_panels:
+            ax.set_xlabel("Lon (°E)", fontsize=14)
+        if c_i == 0:
+            ax.set_ylabel("Lat (°N)", fontsize=14)
+        ax.tick_params(labelsize=7)
+        plt.colorbar(im, ax=ax, fraction=0.06, aspect=40, pad=0.01)
 
     cfg.output_png.parent.mkdir(parents=True, exist_ok=True)
     fig.subplots_adjust(wspace=0.05, hspace=0.12, top=0.92, bottom=0.04, left=0.02, right=0.98)

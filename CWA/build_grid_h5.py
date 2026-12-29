@@ -15,32 +15,33 @@ from shapely.ops import unary_union
 from tqdm import tqdm
 
 BASE_DIR = Path(__file__).resolve().parent
-CHANNELS: Tuple[str, ...] = ("Tx", "RH", "StnPres", "U", "V", )#"Precp", "GloblRad")
-DEG_TO_KM = 111.32
+ALL_CHANNELS: Tuple[str, ...] = ("Tx", "RH", "StnPres", "U", "V", "Precp", "GloblRad")
+DEG_TO_KM = 111.32  # Mean meridian length per degree of latitude (km)
 
 @dataclass(frozen=True)
 class GridConfig:
     """User-editable settings for (T, C, H, W) HDF5 tensor generation."""
-    parquet_dir: Path = BASE_DIR / "output/parquet"              # Directory with yearly Parquet & station_meta.parquet
-    output_h5: Path = BASE_DIR / "output/cwa_grid_2021_2025.h5"  # Output single HDF5 file path (float 16)
-    start_date: str = "2021-01-01"                               # Inclusive start date (YYYY-MM-DD)
-    end_date: str = "2025-12-31"                                 # Inclusive end date (YYYY-MM-DD)
-    lat_min: float = 21.5                                        # Southern boundary (degrees N)
-    lat_max: float = 25.5                                        # Northern boundary (degrees N)
-    lon_min: float = 120.0                                       # Western boundary (degrees E)
-    lon_max: float = 122.0                                       # Eastern boundary (degrees E)
-    height: int = 800                                            # Grid rows along latitude (H, South-to-North)
-    width: int = 400                                             # Grid columns along longitude (W, West-to-East)
-    idw_k: int = 10                                              # Target number of valid nearest stations per pixel
-    idw_pool_k: int = 48                                         # Candidate pool size to skip offline stations
-    idw_power: float = 2.0                                       # Inverse-distance exponent (p in 1 / (d^p + s^p))
-    idw_smooth_km: float = 2.0                                   # Smoothing radius s in km (0.0 = raw IDW)
-    max_dist_km: Optional[float] = None                          # Optional search radius cap in km; None = unlimited
-    land_only: bool = True                                       # True to interpolate land pixels only (ocean = NaN)
-    compression: Optional[str] = "lzf"                           # HDF5 compression ("gzip", "lzf", or None)
-    compression_opts: int = 1                                    # Gzip level (used when compression == "gzip")
-    shuffle: bool = True                                         # Byte-shuffle filter for float16 compression
-    overwrite: bool = False                                      # True to rebuild HDF5 from scratch; False to resume
+    parquet_dir: Path = BASE_DIR / "output/parquet"                # Directory with yearly Parquet & station_meta.parquet
+    output_h5: Path = BASE_DIR / "output/cwa_grid_2021_2025.h5"    # Output single HDF5 file path (float16)
+    channels: Tuple[str, ...] = ("Tx", "RH", "StnPres", "U", "V")  # Output channels (set ALL_CHANNELS for 7ch)
+    start_date: str = "2021-01-01"                                 # Inclusive start date (YYYY-MM-DD)
+    end_date: str = "2025-12-31"                                   # Inclusive end date (YYYY-MM-DD)
+    lat_min: float = 21.5                                          # Southern boundary (degrees N)
+    lat_max: float = 25.5                                          # Northern boundary (degrees N)
+    lon_min: float = 120.0                                         # Western boundary (degrees E)
+    lon_max: float = 122.0                                         # Eastern boundary (degrees E)
+    height: int = 800                                              # Grid rows along latitude (H, South-to-North)
+    width: int = 400                                               # Grid columns along longitude (W, West-to-East)
+    idw_k: int = 10                                                # Target number of valid nearest stations per pixel
+    idw_pool_k: int = 48                                           # Candidate pool size to skip offline stations
+    idw_power: float = 2.0                                         # Inverse-distance exponent (p in 1 / (d^p + s^p))
+    idw_smooth_km: float = 2.0                                     # Smoothing radius s in km (0.0 = raw IDW)
+    max_dist_km: Optional[float] = None                            # Optional search radius cap in km; None = unlimited
+    land_only: bool = True                                         # True to interpolate land pixels only (ocean = NaN)
+    compression: Optional[str] = "lzf"                             # HDF5 compression ("gzip", "lzf", or None)
+    compression_opts: int = 1                                      # Gzip level (used when compression == "gzip")
+    shuffle: bool = True                                           # Byte-shuffle filter for float16 compression
+    overwrite: bool = False                                        # True to rebuild HDF5 from scratch; False to resume
 
 CONFIG = GridConfig()
 
@@ -74,7 +75,7 @@ def build_grid(cfg: GridConfig) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.
     lats = (cfg.lat_min + res_lat * np.arange(cfg.height, dtype=np.float64)).astype(np.float32)
     lons = (cfg.lon_min + res_lon * np.arange(cfg.width, dtype=np.float64)).astype(np.float32)
     lon_g, lat_g = np.meshgrid(lons, lats)
-    cos_lat = float(np.cos(np.deg2rad(0.5 * (cfg.lat_min + cfg.lat_max))))
+    cos_lat = float(np.cos(np.deg2rad(0.5 * (cfg.lat_min + cfg.lat_max))))  # Mid-latitude lon scaling factor
 
     if cfg.land_only:
         shp = shpreader.natural_earth(resolution="10m", category="physical", name="land")
@@ -85,7 +86,7 @@ def build_grid(cfg: GridConfig) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.
         land_mask = np.ones((cfg.height, cfg.width), dtype=bool)
 
     active = land_mask.ravel()
-    active_pts = to_km_xy(lat_g.ravel()[active], lon_g.ravel()[active], cos_lat)
+    active_pts = to_km_xy(lat_g.ravel()[active], lon_g.ravel()[active], cos_lat)  # (N_active, 2)
     return lats, lons, land_mask, active_pts, cos_lat
 
 def load_station_coords(parquet_dir: Path) -> pd.DataFrame:
@@ -98,11 +99,11 @@ def load_station_coords(parquet_dir: Path) -> pd.DataFrame:
 def precompute_year_trees(df: pd.DataFrame, coords: pd.DataFrame, active_pts: np.ndarray,
                             cos_lat: float, cfg: GridConfig) -> Dict[str, Tuple[Dict[str, int], np.ndarray, np.ndarray]]:
     """Build per-channel k-NN candidate pools using only stations active in the given DataFrame."""
-    smooth_term = np.power(cfg.idw_smooth_km, cfg.idw_power) + 1e-6
+    smooth_term = np.power(cfg.idw_smooth_km, cfg.idw_power) + 1e-6  # Avoid 0/0 when d=0 and s=0
     pool_target = max(cfg.idw_k, cfg.idw_pool_k)
     result: Dict[str, Tuple[Dict[str, int], np.ndarray, np.ndarray]] = {}
 
-    for ch in CHANNELS:
+    for ch in cfg.channels:
         if ch not in df.columns:
             continue
         sids = sorted(s for s in df.loc[df[ch].notna(), "station_id"].unique() if s in coords.index)
@@ -124,21 +125,20 @@ def precompute_year_trees(df: pd.DataFrame, coords: pd.DataFrame, active_pts: np
 def compute_wind_uv(ws: np.ndarray, wd: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Convert wind speed and meteorological direction (from-direction, deg) to (U, V) vectors."""
     rad = np.deg2rad(wd)
-    calm = ws == 0.0
-    u = np.where(calm, 0.0, -ws * np.sin(rad)).astype(np.float32)
-    v = np.where(calm, 0.0, -ws * np.cos(rad)).astype(np.float32)
+    calm = ws == 0.0  # Guard against NaN wind direction on calm hours
+    u = np.where(calm, 0.0, -ws * np.sin(rad)).astype(np.float32)  # +East (from-deg -> flow vector)
+    v = np.where(calm, 0.0, -ws * np.cos(rad)).astype(np.float32)  # +North
     return u, v
 
-def open_or_create_h5(
-    cfg: GridConfig, timestamps: pd.DatetimeIndex, lats: np.ndarray, lons: np.ndarray, land_mask: np.ndarray
-) -> h5py.File:
+def open_or_create_h5(cfg: GridConfig, ts: pd.DatetimeIndex, lats: np.ndarray, lons: np.ndarray, mask: np.ndarray) -> h5py.File:
     """Create a new (T, C, H, W) HDF5 file or reopen an existing one for resume."""
     cfg.output_h5.parent.mkdir(parents=True, exist_ok=True)
-    n_time, n_ch = len(timestamps), len(CHANNELS)
+    n_time, n_ch = len(ts), len(cfg.channels)
 
     if cfg.output_h5.exists() and not cfg.overwrite:
         hf = h5py.File(cfg.output_h5, "r+")
         assert hf["data"].shape == (n_time, n_ch, cfg.height, cfg.width), "Existing HDF5 shape mismatch"
+        assert [c.decode("ascii") for c in hf["channels"][:]] == list(cfg.channels), "Existing HDF5 channels mismatch"
         return hf
 
     hf = h5py.File(cfg.output_h5, "w")
@@ -154,12 +154,12 @@ def open_or_create_h5(
         ds_kwargs["compression_opts"] = cfg.compression_opts
     hf.create_dataset("data", **ds_kwargs)
     hf.create_dataset("written", data=np.zeros(n_time, dtype=np.bool_))
-    ts_bytes = np.array([t.strftime("%Y-%m-%dT%H:%M:%S").encode("ascii") for t in timestamps], dtype="S19")
+    ts_bytes = np.array([t.strftime("%Y-%m-%dT%H:%M:%S").encode("ascii") for t in ts], dtype="S19")
     hf.create_dataset("timestamps", data=ts_bytes, compression="gzip")
-    hf.create_dataset("channels", data=np.array([c.encode("ascii") for c in CHANNELS], dtype="S16"))
+    hf.create_dataset("channels", data=np.array([c.encode("ascii") for c in cfg.channels], dtype="S16"))
     hf.create_dataset("lat", data=lats)
     hf.create_dataset("lon", data=lons)
-    hf.create_dataset("land_mask", data=land_mask, compression=cfg.compression)
+    hf.create_dataset("land_mask", data=mask, compression=cfg.compression)
     hf.attrs.update({
         "layout": "TCHW",
         "crs": "EPSG:4326",
@@ -177,6 +177,7 @@ def run(cfg: GridConfig = CONFIG) -> Path:
     """Grid hourly Parquet files into a single (T, C, H, W) float16 HDF5 dataset."""
     t_start, t_end = pd.Timestamp(f"{cfg.start_date} 00:00:00"), pd.Timestamp(f"{cfg.end_date} 23:00:00")
     assert t_start <= t_end, "start_date must be <= end_date"
+    assert cfg.channels, "channels must not be empty"
 
     timestamps = pd.date_range(t_start, t_end, freq="1h")
     ts_to_idx = {ts: i for i, ts in enumerate(timestamps)}
@@ -190,8 +191,8 @@ def run(cfg: GridConfig = CONFIG) -> Path:
     coords = load_station_coords(cfg.parquet_dir)
     lats, lons, land_mask, active_pts, cos_lat = build_grid(cfg)
     active_flat = np.flatnonzero(land_mask.ravel())
-    active_buf = np.full(len(active_flat), np.nan, dtype=np.float32)
-    frame_buf = np.full((len(CHANNELS), cfg.height * cfg.width), np.nan, dtype=np.float16)
+    active_buf = np.full(len(active_flat), np.nan, dtype=np.float32)               # (N_active,)
+    frame_buf = np.full((len(cfg.channels), cfg.height * cfg.width), np.nan, dtype=np.float16)  # (C, H*W)
 
     with open_or_create_h5(cfg, timestamps, lats, lons, land_mask) as hf:
         data_ds, written_ds = hf["data"], hf["written"]
@@ -208,12 +209,12 @@ def run(cfg: GridConfig = CONFIG) -> Path:
             trees = precompute_year_trees(df, coords, active_pts, cos_lat, cfg)
             ch_pos: Dict[str, np.ndarray] = {
                 ch: df["station_id"].map(trees[ch][0]).fillna(-1).to_numpy(dtype=np.int32)
-                for ch in CHANNELS if ch in trees and ch in df.columns
+                for ch in cfg.channels if ch in trees
             }
             ch_arrs: Dict[str, np.ndarray] = {ch: df[ch].to_numpy(dtype=np.float32) for ch in ch_pos}
 
             ts_vals = df["timestamp"].to_numpy()
-            change_idx = np.flatnonzero(ts_vals[1:] != ts_vals[:-1]) + 1
+            change_idx = np.flatnonzero(ts_vals[1:] != ts_vals[:-1]) + 1  # Hour-slice boundaries (sorted Parquet)
             starts = np.concatenate(([0], change_idx))
             ends = np.concatenate((change_idx, [len(ts_vals)]))
 
@@ -223,7 +224,7 @@ def run(cfg: GridConfig = CONFIG) -> Path:
                     continue
 
                 frame_buf.fill(np.float16(np.nan))
-                for c_idx, ch in enumerate(CHANNELS):
+                for c_idx, ch in enumerate(cfg.channels):
                     if ch not in ch_pos:
                         continue
                     sid_to_idx, nn_idx, nn_w = trees[ch]
@@ -234,7 +235,7 @@ def run(cfg: GridConfig = CONFIG) -> Path:
                     idw_interpolate(vals, nn_idx, nn_w, cfg.idw_k, active_buf)
                     frame_buf[c_idx, active_flat] = active_buf.astype(np.float16)
 
-                data_ds[t_idx] = frame_buf.reshape(len(CHANNELS), cfg.height, cfg.width)
+                data_ds[t_idx] = frame_buf.reshape(len(cfg.channels), cfg.height, cfg.width)  # (C, H, W)
                 written_ds[t_idx] = True
                 written[t_idx] = True
 

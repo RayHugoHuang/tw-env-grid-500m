@@ -8,7 +8,7 @@ from tqdm import tqdm
 
 BASE_DIR = Path(__file__).resolve().parent
 FEATURES = ("PM2.5", "PM10", "O3", "NO2", "CO", "SO2")
-NA_VALUES = ("#", "NR", "*", "x", "A", " ", "")
+NA_VALUES = ("#", "NR", "*", "x", "A", " ", "")  # MOENV/LEPB invalid or missing value markers
 CITY_KEY_MAP = {"台北": "taipei", "桃園": "taoyuan", "台中": "taichung", "高雄": "kaohsiung"}
 
 @dataclass(frozen=True)
@@ -23,42 +23,29 @@ class PreprocessConfig:
 
 CONFIG = PreprocessConfig()
 
-def load_city_stations(site_csv: Path) -> dict:
-    """Load city -> station list mapping from local_sitecoor.csv."""
-    df = pd.read_csv(site_csv, usecols=["sitename", "city"], encoding="utf-8-sig")
-    mapping = {}
-    for city_zh, grp in df.groupby("city"):
-        key = CITY_KEY_MAP.get(str(city_zh).strip())
-        if key:
-            mapping[key] = grp["sitename"].astype(str).tolist()
-    return mapping
-
-def save_station(site: str, df: pd.DataFrame, out_dir: Path, date_strs: list, features: tuple) -> None:
-    """Align station observations with a full (date x feature x 24h) template and save CSV."""
+def save_station(site: str, df: pd.DataFrame, template_idx: pd.MultiIndex, out_dir: Path) -> None:
+    """Align station observations with the shared (date x feature x 24h) template and save CSV."""
     hours = list(range(24))
-    idx = pd.MultiIndex.from_product([date_strs, list(features)], names=["日期", "測項"])
-    grid = pd.DataFrame(np.nan, index=idx, columns=hours, dtype=np.float64)
+    grid = pd.DataFrame(np.nan, index=template_idx, columns=hours, dtype=np.float64)
 
     if not df.empty:
         sub = df.copy()
-        sub.columns = [int(c) if str(c).isdigit() else c for c in sub.columns]
+        sub.columns = [int(c) if str(c).isdigit() else c for c in sub.columns]  # Normalize "00"/"0" -> int 0..23
         hour_cols = [h for h in hours if h in sub.columns]
         for h in hour_cols:
             sub[h] = pd.to_numeric(sub[h], errors="coerce")
-        sub = sub.drop_duplicates(subset=["日期", "測項"], keep="last").set_index(["日期", "測項"])[hour_cols]
+        sub = sub.drop_duplicates(subset=["日期", "測項"], keep="last").set_index(["日期", "測項"])[hour_cols]  # Keep latest
         grid.update(sub)
 
     out = grid.reset_index()
     out.insert(0, "測站", site)
     out.to_csv(out_dir / f"{site}.csv", encoding="utf-8-sig", index=False)
 
-def process_taipei(base_dir: Path, stations: list, out_dir: Path, date_strs: list, cfg: PreprocessConfig) -> None:
+def process_taipei(base_dir: Path, stations: list, template_idx: pd.MultiIndex, cfg: PreprocessConfig) -> None:
     """Parse Taipei .ods monthly archives into standardized station CSVs."""
-    ods_files = sorted(base_dir.glob("*.ods"))
-    if not ods_files:
+    if not (ods_files := sorted(base_dir.glob("*.ods"))):
         return
-    dfs = [pd.read_excel(f, engine="odf") for f in tqdm(ods_files, desc="Loading Taipei .ods")]
-    df = pd.concat(dfs, ignore_index=True)
+    df = pd.concat([pd.read_excel(f, engine="odf") for f in tqdm(ods_files, desc="Loading Taipei .ods")], ignore_index=True)
     df["測站"] = df["測站"].astype(str).str.replace("站", "", regex=False)
     dt = pd.to_datetime(df["日期"])
     df["日期"], df["小時"] = dt.dt.strftime("%Y-%m-%d"), dt.dt.hour
@@ -67,15 +54,14 @@ def process_taipei(base_dir: Path, stations: list, out_dir: Path, date_strs: lis
     pivoted = melted.pivot(index=["測站", "日期", "測項"], columns="小時", values="值").reset_index()
 
     for site in tqdm(stations, desc="Saving Taipei sites"):
-        save_station(site, pivoted[pivoted["測站"] == site], out_dir, date_strs, cfg.features)
+        save_station(site, pivoted[pivoted["測站"] == site], template_idx, cfg.out_dir)
 
-def process_taoyuan(base_dir: Path, stations: list, out_dir: Path, date_strs: list, cfg: PreprocessConfig) -> None:
-    """Parse Taoyuan .xlsx dataset into standardized station CSVs."""
-    xlsx_files = sorted(base_dir.glob("*.xlsx"))
-    if not xlsx_files:
+def process_taoyuan(base_dir: Path, stations: list, template_idx: pd.MultiIndex, cfg: PreprocessConfig) -> None:
+    """Parse Taoyuan .xlsx datasets into standardized station CSVs."""
+    if not (xlsx_files := sorted(base_dir.glob("*.xlsx"))):
         return
-    df = pd.read_excel(xlsx_files[0])
-    df["測站"] = (
+    df = pd.concat([pd.read_excel(f) for f in xlsx_files], ignore_index=True)
+    df["測站"] = (  # Align raw Taoyuan station names to local_sitecoor.csv
         df["測站"].astype(str)
         .str.replace("(局)", "", regex=False)
         .str.replace("新興國小", "新興", regex=False)
@@ -83,15 +69,14 @@ def process_taoyuan(base_dir: Path, stations: list, out_dir: Path, date_strs: li
     df["日期"] = pd.to_datetime(df["日期"]).dt.strftime("%Y-%m-%d")
 
     for site in tqdm(stations, desc="Saving Taoyuan sites"):
-        save_station(site, df[df["測站"] == site], out_dir, date_strs, cfg.features)
+        save_station(site, df[df["測站"] == site], template_idx, cfg.out_dir)
 
-def process_taichung(base_dir: Path, stations: list, out_dir: Path, date_strs: list, cfg: PreprocessConfig) -> None:
+def process_taichung(base_dir: Path, stations: list, template_idx: pd.MultiIndex, cfg: PreprocessConfig) -> None:
     """Parse Taichung tab-delimited Big5 .xls files into standardized station CSVs."""
     na_vals = list(cfg.na_values)
     for site in tqdm(stations, desc="Processing Taichung sites"):
-        files = sorted((base_dir / site).rglob("*.xls"))
         dfs = []
-        for path in files:
+        for path in sorted((base_dir / site).rglob("*.xls")):
             sub = pd.read_csv(
                 path, sep="\t", encoding="big5",
                 usecols=lambda x: x in ("日期", "測項") or x.isdigit(),
@@ -99,29 +84,28 @@ def process_taichung(base_dir: Path, stations: list, out_dir: Path, date_strs: l
             )
             sub["日期"] = pd.to_datetime(sub["日期"]).dt.strftime("%Y-%m-%d")
             dfs.append(sub)
-        save_station(site, pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame(), out_dir, date_strs, cfg.features)
+        save_station(site, pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame(), template_idx, cfg.out_dir)
 
-def process_kaohsiung(base_dir: Path, stations: list, out_dir: Path, date_strs: list, cfg: PreprocessConfig) -> None:
+def process_kaohsiung(base_dir: Path, stations: list, template_idx: pd.MultiIndex, cfg: PreprocessConfig) -> None:
     """Parse Kaohsiung CP950 per-pollutant .csv files into standardized station CSVs."""
     na_vals = list(cfg.na_values)
     for site in tqdm(stations, desc="Processing Kaohsiung sites"):
-        files = sorted((base_dir / site).rglob("*.csv"))
         dfs = []
-        for path in files:
+        for path in sorted((base_dir / site).rglob("*.csv")):
             with open(path, "r", encoding="cp950") as f:
                 header_parts = f.readline().split(",")
-            if len(header_parts) < 2 or "：" not in header_parts[1]:
+            if len(header_parts) < 2 or "：" not in header_parts[1]:  # Line 1 holds pollutant after fullwidth colon
                 continue
             feat = header_parts[1].split("：", 1)[1].strip()
             sub = pd.read_csv(path, skiprows=1, encoding="cp950", na_values=na_vals, skipinitialspace=True)
             sub = sub.rename(columns={sub.columns[0]: "日期"})
-            sub = sub[sub["日期"].astype(str).str.match(r"^\d{4}/\d{2}/\d{2}")]
+            sub = sub[sub["日期"].astype(str).str.match(r"^\d{4}/\d{2}/\d{2}")]  # Drop summary footer rows
             if sub.empty:
                 continue
             sub["日期"] = pd.to_datetime(sub["日期"]).dt.strftime("%Y-%m-%d")
             sub["測項"] = feat
             dfs.append(sub)
-        save_station(site, pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame(), out_dir, date_strs, cfg.features)
+        save_station(site, pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame(), template_idx, cfg.out_dir)
 
 CITY_PARSERS = {
     "taipei": process_taipei,
@@ -133,15 +117,20 @@ CITY_PARSERS = {
 def main(cfg: PreprocessConfig = CONFIG) -> None:
     """Run all registered municipal parsers for the configured year."""
     date_strs = pd.date_range(f"{cfg.year}-01-01", f"{cfg.year}-12-31", freq="D").strftime("%Y-%m-%d").tolist()
-    city_stations = load_city_stations(cfg.site_csv)
+    template_idx = pd.MultiIndex.from_product([date_strs, list(cfg.features)], names=["日期", "測項"])
+    site_df = pd.read_csv(cfg.site_csv, usecols=["sitename", "city"], encoding="utf-8-sig")
+    city_stations = {
+        key: grp["sitename"].astype(str).tolist()
+        for city_zh, grp in site_df.groupby("city")
+        if (key := CITY_KEY_MAP.get(str(city_zh).strip()))
+    }
     cfg.out_dir.mkdir(parents=True, exist_ok=True)
     print(f"Output directory: {cfg.out_dir}")
 
     for city, parser in CITY_PARSERS.items():
-        stations = city_stations.get(city, [])
-        if stations:
+        if stations := city_stations.get(city):
             print(f"Processing {city} ({len(stations)} stations)...")
-            parser(cfg.raw_dir / city, stations, cfg.out_dir, date_strs, cfg)
+            parser(cfg.raw_dir / city, stations, template_idx, cfg)
 
 if __name__ == "__main__":
     main()

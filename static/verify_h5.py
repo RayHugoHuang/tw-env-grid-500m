@@ -26,14 +26,13 @@ LAND_NAMES = [
 ]
 
 def plot_grid(
-    stack, titles: list, suptitle: str, fname: str, nrows: int, ncols: int, figsize: tuple,
-    vis_dir: Path = VIS_DIR, dpi: int = 200, cbar_label: str = "", vmin=None, vmax=None,
-    cmap: str = "viridis", coast_color: str = "#555555", coast_lw: float = 0.6,
-    bg_color: str = "#f5f7fa",
+    stack: np.ndarray, titles: list, suptitle: str, fname: str, nrows: int, ncols: int, figsize: tuple,
+    cfg: VerifyConfig = CONFIG, cbar_label: str = "", vmin=None, vmax=None,
+    cmap: str = "viridis", coast_color: str = "#555555", coast_lw: float = 0.6, bg_color: str = "#f5f7fa",
 ) -> None:
     """Plot 2D or 3D channel stacks in a compact Cartopy grid with a shared colorbar."""
     if stack.ndim == 2:
-        stack = stack[..., None]
+        stack = stack[..., None]  # (H, W, 1)
     n = stack.shape[-1]
     proj = ccrs.PlateCarree()
     xticks = np.linspace(LON_MIN, LON_MAX, 3 if ncols > 1 else 5)
@@ -83,57 +82,44 @@ def plot_grid(
     if suptitle:
         fig.suptitle(suptitle, fontsize=14, weight="bold")
 
-    path = vis_dir / fname
-    fig.savefig(path, dpi=dpi, bbox_inches="tight", pad_inches=0.06)
+    path = cfg.vis_dir / fname
+    fig.savefig(path, dpi=cfg.dpi, bbox_inches="tight", pad_inches=0.06)
     plt.close(fig)
     print(f"  Saved {path}")
-
-def vis_landuse_pop(f, cfg: VerifyConfig) -> None:
-    """Visualize population density and 9-category land use ratios."""
-    plot_grid(
-        f["pop_density"][:], ["Population Density (Z-score)"], "", "pop_density_visualization.png",
-        1, 1, (4.2, 7.2), cfg.vis_dir, cfg.dpi, cbar_label="Z-score",
-        vmin=-0.5, vmax=4.0, cmap="viridis",
-    )
-    plot_grid(
-        f["land_use"][:], LAND_NAMES, "Taiwan 9-Category Land Use Ratios", "land_use_visualization.png",
-        3, 3, (6.0, 9.4), cfg.vis_dir, cfg.dpi, cbar_label="Area Ratio",
-        vmin=0.0, vmax=1.0, cmap="plasma",
-    )
-
-def vis_teds(f, cfg: VerifyConfig) -> None:
-    """Visualize 8-pollutant TEDS emission Z-scores."""
-    pollutants = f.attrs["pollutants"].split(",")
-    plot_grid(
-        f["TEDS"][:], pollutants, "TEDS 13 Emissions (Z-score)", "TEDS13_visualization.png",
-        2, 4, (8.0, 6.9), cfg.vis_dir, cfg.dpi, cbar_label="Z-score",
-        vmin=-0.5, vmax=3.0, cmap="YlOrRd",
-    )
-
-def vis_dsm(f, cfg: VerifyConfig) -> None:
-    """Visualize 500 m binned Digital Surface Model elevation with 10m coastline."""
-    plot_grid(
-        f["elevation"][:], ["Taiwan 500 m DSM Elevation"], "", "dsm_500m_visualization.png",
-        1, 1, (4.2, 7.2), cfg.vis_dir, cfg.dpi, cbar_label="Elevation (m)",
-        vmin=0.0, vmax=3800.0, cmap="terrain", coast_color="white", coast_lw=0.75, bg_color="#1f3b73",
-    )
-
-TARGETS = {"landuse_pop.h5": vis_landuse_pop, "TEDS13.h5": vis_teds, "dsm_500m.h5": vis_dsm}
 
 def main(cfg: VerifyConfig = CONFIG) -> None:
     """Check shapes of all available static HDF5 files and render visualizations."""
     cfg.vis_dir.mkdir(parents=True, exist_ok=True)
 
-    for name, vis in TARGETS.items():
-        path = cfg.h5_dir / name
-        if not path.exists():
+    for name in ("landuse_pop.h5", "TEDS13.h5", "dsm_500m.h5"):
+        if not (path := cfg.h5_dir / name).exists():
             print(f"Skip {name}: not found")
             continue
         with h5py.File(path, "r") as f:
             for k, d in f.items():
-                assert d.ndim < 2 or d.shape[:2] == (H, W), f"{name}/{k}: unexpected shape {d.shape}"
+                assert d.ndim < 2 or d.shape[:2] == (H, W), f"{name}/{k}: unexpected shape {d.shape}"  # Skip 1D axes
             print(f"{name}: shape check PASSED")
-            vis(f, cfg)
+            if name == "landuse_pop.h5":
+                plot_grid(
+                    f["pop_density"][:], ["Population Density (Z-score)"], "", "pop_density_visualization.png",
+                    1, 1, (4.2, 7.2), cfg, cbar_label="Z-score", vmin=-0.5, vmax=4.0, cmap="viridis",
+                )
+                plot_grid(
+                    f["land_use"][:], LAND_NAMES, "Taiwan 9-Category Land Use Ratios", "land_use_visualization.png",
+                    3, 3, (6.0, 9.4), cfg, cbar_label="Area Ratio", vmin=0.0, vmax=1.0, cmap="plasma",
+                )
+            elif name == "TEDS13.h5":
+                plot_grid(
+                    f["TEDS"][:], f.attrs["pollutants"].split(","), "TEDS 13 Emissions (Z-score)",
+                    "TEDS13_visualization.png", 2, 4, (8.0, 6.9), cfg, cbar_label="Z-score",
+                    vmin=-0.5, vmax=3.0, cmap="YlOrRd",
+                )
+            elif name == "dsm_500m.h5":
+                plot_grid(
+                    f["elevation"][:], ["Taiwan 500 m DSM Elevation"], "", "dsm_500m_visualization.png",
+                    1, 1, (4.2, 7.2), cfg, cbar_label="Elevation (m)", vmin=0.0, vmax=3800.0,
+                    cmap="terrain", coast_color="white", coast_lw=0.75, bg_color="#1f3b73",
+                )
 
 if __name__ == "__main__":
     main()

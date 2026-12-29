@@ -1,6 +1,6 @@
 # Taiwan CWA CODiS Weather Pipeline & 72h Forecast Error Profiling
 
-End-to-end pipeline for Taiwan CWA CODiS hourly observations (2021–2025): automated download, smoothed k-NN IDW spatial gridding (`(T, 7, 800, 400)` HDF5), LOSO-CV validation, and Open-Meteo 72h NWP error profiling for downstream spatiotemporal modeling.
+End-to-end pipeline for Taiwan CWA CODiS hourly observations (2021–2025): automated download, smoothed k-NN IDW spatial gridding (`(T, 5, 800, 400)` default / 7ch optional HDF5), LOSO-CV validation, and Open-Meteo 72h NWP error profiling for downstream spatiotemporal modeling.
 
 ---
 
@@ -33,7 +33,7 @@ pip install -r requirements.txt
 | `build_grid_h5.py` | Numba smoothed k-NN IDW (`k=10, s=2.0 km`, per-year KDTree `pool_k=48`, 10m land mask) | `output/cwa_grid_2021_2025.h5` |
 | `cv_idw_params.py` | 20,000-hour LOSO-CV (4,000/yr) over `k=1..20, s=0..12 km` | `output/idw_loso_cv.csv` |
 | `profile_forecast_error.py` | Open-Meteo `previous-runs-api` vs CWA 1–72h error & AR(1) profiling | `output/forecast_error_72h.csv`, `.png` |
-| `visualize_grid_h5.py` | 8-panel geographic snapshot with 10m Taiwan coastline | `output/grid_preview.png` |
+| `visualize_grid_h5.py` | Adaptive geographic snapshot (6-panel for 5ch, 8-panel for 7ch) with 10m Taiwan coastline | `output/grid_preview.png` |
 | `plot_stations_by_year.py` | Yearly active station map by type (`cwb`, `agr`, `auto_*`) | `output/stations_by_year.png` |
 
 ---
@@ -41,16 +41,16 @@ pip install -r requirements.txt
 ## 3. Core Channels & HDF5 Grid Specification
 
 - **Domain**: South-to-North `800 × 400` (`21.5°N–25.5°N`, `120.0°E–122.0°E`, `0.005°` ≈ 500 m), ocean = `NaN`.
-- **HDF5 (`output/cwa_grid_2021_2025.h5`)**: `data` `(T, 7, 800, 400)` `float16` (`gzip(1)` + byte-shuffle, chunk `(1, 7, 800, 400)`), `timestamps` (UTC+8 ISO-8601), `channels`, `lat`, `lon`, `land_mask`, `written`.
+- **HDF5 (`output/cwa_grid_2021_2025.h5`)**: `data` `(T, 5, 800, 400)` default (set `CONFIG.channels = ALL_CHANNELS` for 7ch), `float16` (`lzf` + byte-shuffle, chunk `(1, C, 800, 400)`, optional `gzip`), `timestamps` (UTC+8 ISO-8601), `channels`, `lat`, `lon`, `land_mask`, `written`.
 
-| Raw CODiS Column | Grid Channel | Description | Unit |
-| :--- | :--- | :--- | :--- |
-| `Tx` | `Tx` | Instantaneous air temperature | °C |
-| `RH` | `RH` | Relative humidity | % |
-| `StnPres` | `StnPres` | Station pressure | hPa |
-| `WS`, `WD` | `U`, `V` | Wind vectors (`-WS·sin(WD)`, `-WS·cos(WD)`) | m/s |
-| `Precp` | `Precp` | Hourly precipitation (`-9.8 -> 0.0`) | mm/h |
-| `GloblRad` | `GloblRad` | Global solar radiation | MJ/m² |
+| Raw CODiS Column | Grid Channel | Default H5 | Description | Unit |
+| :--- | :--- | :---: | :--- | :--- |
+| `Tx` | `Tx` | Yes | Instantaneous air temperature | °C |
+| `RH` | `RH` | Yes | Relative humidity | % |
+| `StnPres` | `StnPres` | Yes | Station pressure | hPa |
+| `WS`, `WD` | `U`, `V` | Yes | Wind vectors (`-WS·sin(WD)`, `-WS·cos(WD)`) | m/s |
+| `Precp` | `Precp` | Optional (7ch) | Hourly precipitation (`-9.8 -> 0.0`) | mm/h |
+| `GloblRad` | `GloblRad` | Optional (7ch) | Global solar radiation | MJ/m² |
 
 ### Active Stations & Gridded Output Preview
 

@@ -34,24 +34,18 @@ def setup_map_ax(ax, extent: list = TAIWAN_EXTENT, left_labels: bool = True) -> 
     gl.top_labels = gl.right_labels = False
     gl.left_labels = left_labels
 
-def calc_tight_bbox(fig, pad: int = 3) -> tuple:
-    """Compute even-sized pixel crop bounds (ymin, ymax, xmin, xmax) for H.264 encoding."""
+def render_video_frames(fig, items: list, update_fn, output_mp4: Path, fps: int = 6, pad: int = 3) -> None:
+    """Render an H.264 MP4 by calling update_fn(item) per frame with even-dimension tight margin cropping."""
+    fig.canvas.draw()
     bbox = fig.get_tightbbox(fig.canvas.get_renderer())
     h, w, _ = np.asarray(fig.canvas.buffer_rgba()).shape
     ymin = max(0, int(h - bbox.y1 * fig.dpi) - pad)
     ymax = min(h, int(h - bbox.y0 * fig.dpi) + pad)
     xmin = max(0, int(bbox.x0 * fig.dpi) - pad)
     xmax = min(w, int(bbox.x1 * fig.dpi) + pad)
-    if (ymax - ymin) % 2 != 0:
-        ymax -= 1
-    if (xmax - xmin) % 2 != 0:
-        xmax -= 1
-    return ymin, ymax, xmin, xmax
+    ymax -= (ymax - ymin) % 2  # H.264 (yuv420p) requires even frame height/width
+    xmax -= (xmax - xmin) % 2
 
-def render_video_frames(fig, items: list, update_fn, output_mp4: Path, fps: int = 6, pad: int = 3) -> None:
-    """Render an H.264 MP4 by calling update_fn(item) per frame with tight margin cropping."""
-    fig.canvas.draw()
-    ymin, ymax, xmin, xmax = calc_tight_bbox(fig, pad=pad)
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
     with imageio.get_writer(str(output_mp4), fps=fps, format="FFMPEG", codec="libx264", macro_block_size=None) as writer:
         for item in tqdm(items, desc=f"Rendering {output_mp4.name}", leave=False):
@@ -61,13 +55,12 @@ def render_video_frames(fig, items: list, update_fn, output_mp4: Path, fps: int 
     plt.close(fig)
     tqdm.write(f"Saved: {output_mp4.name} ({len(items)} frames)")
 
-def render_month_video(csv_path: Path, output_mp4: Path, fps: int = 8, vmin: float = 0.0, vmax: float = 80.0) -> None:
+def render_month_video(csv_path: Path, output_mp4: Path, cfg: VisConfig = CONFIG) -> None:
     """Render a monthly Airbox PM2.5 MP4 video from an hourly CSV file."""
     if not csv_path.exists():
         tqdm.write(f"Warning: CSV file not found ({csv_path})")
         return
-    time_groups = list(pd.read_csv(csv_path, parse_dates=["time"]).groupby("time"))
-    if not time_groups:
+    if not (time_groups := list(pd.read_csv(csv_path, parse_dates=["time"]).groupby("time"))):
         tqdm.write(f"Warning: No data in {csv_path}")
         return
 
@@ -76,7 +69,7 @@ def render_month_video(csv_path: Path, output_mp4: Path, fps: int = 8, vmin: flo
     init_time, init_df = time_groups[0]
     sc = ax.scatter(
         init_df["lon"], init_df["lat"], c=init_df["PM2.5"], cmap="turbo",
-        s=2, alpha=0.8, vmin=vmin, vmax=vmax, transform=ccrs.PlateCarree(),
+        s=2, alpha=0.8, vmin=cfg.vmin, vmax=cfg.vmax, transform=ccrs.PlateCarree(),
     )
     cbar = plt.colorbar(sc, ax=ax, orientation="vertical", pad=0.01, shrink=0.8, aspect=45)
     cbar.set_label("PM2.5 (μg/m³)", fontsize=11)
@@ -86,20 +79,18 @@ def render_month_video(csv_path: Path, output_mp4: Path, fps: int = 8, vmin: flo
     def update(item):
         """Update scatter artist and title for one hourly frame."""
         t_val, sub_df = item
-        sc.set_offsets(sub_df[["lon", "lat"]].values)
-        sc.set_array(sub_df["PM2.5"].values)
+        sc.set_offsets(sub_df[["lon", "lat"]].to_numpy())
+        sc.set_array(sub_df["PM2.5"].to_numpy())
         title_text.set_text(f"Taiwan Airbox PM2.5\n{t_val:%Y-%m-%d %H:00}")
 
-    render_video_frames(fig, time_groups, update, output_mp4, fps=fps, pad=3)
+    render_video_frames(fig, time_groups, update, output_mp4, fps=cfg.fps, pad=3)
 
 def main(cfg: VisConfig = CONFIG) -> None:
     """Generate monthly MP4 videos for all configured years."""
-    cfg.output_dir.mkdir(parents=True, exist_ok=True)
     for y in cfg.years:
         for m in range(1, 13):
             ym = f"{y}{m:02d}"
-            csv_file = cfg.data_dir / str(y) / f"pm25_hourly_{ym}.csv"
-            render_month_video(csv_file, cfg.output_dir / f"pm25_video_{ym}.mp4", cfg.fps, cfg.vmin, cfg.vmax)
+            render_month_video(cfg.data_dir / str(y) / f"pm25_hourly_{ym}.csv", cfg.output_dir / f"pm25_video_{ym}.mp4", cfg)
 
 if __name__ == "__main__":
     main()

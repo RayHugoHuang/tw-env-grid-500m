@@ -16,21 +16,21 @@ class DsmConfig:
 
 CONFIG = DsmConfig()
 
-def get_dsm(cfg: DsmConfig = CONFIG) -> Path:
+def main(cfg: DsmConfig = CONFIG) -> Path:
     """Stream-bin and average MOI 100 m DSM .grd tiles onto the shared 800x400 grid."""
     files = sorted(cfg.dsm_dir.rglob("*100MDSM/*.grd"))
     assert files, f"No .grd files found in {cfg.dsm_dir}"
     print(f"Streaming and binning {len(files)} DSM .grd files...")
 
-    elev_sum = np.zeros((H, W), dtype=np.float64)
-    elev_cnt = np.zeros((H, W), dtype=np.int32)
+    elev_sum = np.zeros((H, W), dtype=np.float64)  # (H, W)
+    elev_cnt = np.zeros((H, W), dtype=np.int32)    # (H, W)
     for f in files:
-        raw = pd.read_csv(f, sep=r"\s+", header=None, dtype=np.float32).values
+        raw = pd.read_csv(f, sep=r"\s+", header=None, dtype=np.float32).to_numpy()
         if raw.size == 0:
             continue
         lon, lat = tm2_to_wgs84(raw[:, 0], raw[:, 1])
         r, c, m = to_index(lon, lat)
-        np.add.at(elev_sum, (r, c), raw[m, 2])
+        np.add.at(elev_sum, (r, c), raw[m, 2])  # Column 2 = elevation (m)
         np.add.at(elev_cnt, (r, c), 1)
 
     valid = elev_cnt > 0
@@ -54,4 +54,4 @@ def get_dsm(cfg: DsmConfig = CONFIG) -> Path:
     return h5_path
 
 if __name__ == "__main__":
-    get_dsm()
+    main()

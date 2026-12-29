@@ -1,6 +1,9 @@
 """Inspect Airbox HDF5 attributes, plot station distribution, and render CSV-vs-HDF5 validation videos."""
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import h5py, matplotlib
 import cartopy.crs as ccrs
@@ -23,7 +26,7 @@ class ValidateConfig:
     output_dir: Path = BASE_DIR / "output/h5_video"                    # Output validation MP4 directory
     station_csv: Path = BASE_DIR / "MOENV_iot_station.csv"             # Station metadata CSV for distribution plot
     station_fig: Path = BASE_DIR / "assets/airbox_distribution.png"    # Output PNG for station spatial distribution
-    num_ts: int = None                                                 # Max timesteps per month (None = all)
+    num_ts: Optional[int] = None                                       # Max timesteps per month (None = all)
     fps: int = 7                                                       # Video frame rate
     vmin: float = 0.0                                                  # Colorbar minimum (ug/m3)
     vmax: float = 80.0                                                 # Colorbar maximum (ug/m3)
@@ -54,32 +57,28 @@ def plot_station_distribution(station_csv: Path = CONFIG.station_csv, output_png
     print(f"Saved: {output_png}")
     return output_png
 
-def render_validation_video(
-    csv_path: Path, h5_path: Path, output_mp4: Path, num_ts: int = None, fps: int = 7, vmin: float = 0.0, vmax: float = 80.0
-) -> None:
+def render_validation_video(csv_path: Path, output_mp4: Path, cfg: ValidateConfig = CONFIG) -> None:
     """Render side-by-side comparison MP4 between raw CSV stations and HDF5 500 m grid."""
-    if not csv_path.exists() or not h5_path.exists():
+    if not csv_path.exists() or not cfg.h5_path.exists():
         return
 
     ym = csv_path.stem.split("_")[-1]
     df = pd.read_csv(csv_path, parse_dates=["time"])
     df = df[df["time"].dt.strftime("%Y%m") == ym]
-    time_groups = list(df.groupby("time"))[:num_ts]
-    if not time_groups:
+    if not (time_groups := list(df.groupby("time"))[: cfg.num_ts]):
         return
 
-    with h5py.File(h5_path, "r") as h5_file:
+    with h5py.File(cfg.h5_path, "r") as h5_file:
         h5_data = h5_file["pm25"]
         ts = pd.to_datetime(h5_file["timestamps"][:].astype(str))
         time_index_map = {t: i for i, t in enumerate(ts)}
-        time_groups = [(t, g) for t, g in time_groups if t in time_index_map]
-        if not time_groups:
+        if not (time_groups := [(t, g) for t, g in time_groups if t in time_index_map]):
             return
 
         res = float(h5_file.attrs["resolution"])
         if "lat" in h5_file and "lon" in h5_file:
             lats, lons = h5_file["lat"][:], h5_file["lon"][:]
-            img_extent = [
+            img_extent = [  # Half-cell shift aligns imshow pixel edges to cell centers
                 float(lons[0]) - res / 2, float(lons[-1]) + res / 2,
                 float(lats[0]) - res / 2, float(lats[-1]) + res / 2,
             ]
@@ -95,14 +94,14 @@ def render_validation_video(
         init_time, init_df = time_groups[0]
         sc1 = ax1.scatter(
             init_df["lon"], init_df["lat"], c=init_df["PM2.5"], cmap="turbo",
-            s=0.5, alpha=0.8, vmin=vmin, vmax=vmax, transform=ccrs.PlateCarree(),
+            s=0.5, alpha=0.8, vmin=cfg.vmin, vmax=cfg.vmax, transform=ccrs.PlateCarree(),
         )
         title1 = ax1.set_title(f"Raw CSV Stations (N={len(init_df):,})", fontsize=11)
 
         init_grid = h5_data[time_index_map[init_time], 0]
         im2 = ax2.imshow(
             init_grid, origin="lower", extent=img_extent,
-            cmap="turbo", vmin=vmin, vmax=vmax, transform=ccrs.PlateCarree(), interpolation="nearest",
+            cmap="turbo", vmin=cfg.vmin, vmax=cfg.vmax, transform=ccrs.PlateCarree(), interpolation="nearest",
         )
         title2 = ax2.set_title(f"HDF5 500m Grid (Valid Cells={np.count_nonzero(~np.isnan(init_grid)):,})", fontsize=11)
 
@@ -114,31 +113,29 @@ def render_validation_video(
         def update(item):
             """Update scatter and grid artists for one validation timestamp."""
             t_val, sub_df = item
-            sc1.set_offsets(sub_df[["lon", "lat"]].values)
-            sc1.set_array(sub_df["PM2.5"].values)
+            sc1.set_offsets(sub_df[["lon", "lat"]].to_numpy())
+            sc1.set_array(sub_df["PM2.5"].to_numpy())
             title1.set_text(f"Raw CSV Stations (N={len(sub_df):,})")
             grid_frame = h5_data[time_index_map[t_val], 0]
             im2.set_data(grid_frame)
             title2.set_text(f"HDF5 500m Grid (Valid Cells={np.count_nonzero(~np.isnan(grid_frame)):,})")
             sup_title.set_text(f"Comparison: {t_val:%Y-%m-%d %H:00}")
 
-        render_video_frames(fig, time_groups, update, output_mp4, fps=fps, pad=5)
+        render_video_frames(fig, time_groups, update, output_mp4, fps=cfg.fps, pad=5)
 
 def main(cfg: ValidateConfig = CONFIG) -> None:
     """Inspect HDF5 metadata and render monthly validation comparison videos."""
-    if cfg.h5_path.exists():
-        inspect_h5(cfg.h5_path)
+    if not cfg.h5_path.exists():
+        print(f"Skip: HDF5 not found ({cfg.h5_path})")
+        return
+    inspect_h5(cfg.h5_path)
     for y in cfg.years:
         for m in range(1, 13):
             ym = f"{y}{m:02d}"
             render_validation_video(
-                csv_path=cfg.data_dir / str(y) / f"pm25_hourly_{ym}.csv",
-                h5_path=cfg.h5_path,
-                output_mp4=cfg.output_dir / f"comparison_{ym}.mp4",
-                num_ts=cfg.num_ts,
-                fps=cfg.fps,
-                vmin=cfg.vmin,
-                vmax=cfg.vmax,
+                cfg.data_dir / str(y) / f"pm25_hourly_{ym}.csv",
+                cfg.output_dir / f"comparison_{ym}.mp4",
+                cfg,
             )
 
 if __name__ == "__main__":

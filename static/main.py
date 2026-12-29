@@ -26,7 +26,7 @@ PIPELINES = {
         "desc": "Stream-bin MOI 100 m DSM point cloud to 500 m grid",
         "in": "raw/TW_DSM/**/*100MDSM/*.grd",
         "out": "output/dsm_500m.h5",
-        "func": process_dsm.get_dsm,
+        "func": process_dsm.main,
     },
     "verify": {
         "desc": "Validate HDF5 array shapes and generate all 4 visualization PNGs",
@@ -45,7 +45,7 @@ def run(steps: list) -> None:
         step["func"]()
 
 if __name__ == "__main__":
-    all_keys = list(PIPELINES.keys())
+    all_keys = list(PIPELINES)
     parser = argparse.ArgumentParser(description="Pipeline runner for Taiwan static gridded features")
     parser.add_argument(
         "--steps",

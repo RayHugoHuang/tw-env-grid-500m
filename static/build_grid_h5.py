@@ -41,23 +41,23 @@ def main(cfg: LandusePopConfig = CONFIG) -> None:
     )
 
     print("Step 2: Area-weighted grid aggregation...")
-    r, c, m = to_index(df["lon"].values, df["lat"].values)
+    r, c, m = to_index(df["lon"].to_numpy(), df["lat"].to_numpy())
     df = df[m]
     print(f"  {m.sum()} / {len(m)} codebases within grid")
 
-    area = np.zeros((H, W), dtype=np.float64)
-    pop = np.zeros((H, W), dtype=np.float64)
-    land = np.zeros((H, W, len(land_cols)), dtype=np.float64)
-    np.add.at(area, (r, c), df["AREA_SUM"].values)
-    np.add.at(land, (r, c), df[land_cols].values)
-    np.add.at(pop, (r, c), (df["P_DEN"] * df["AREA_SUM"]).values)
+    area = np.zeros((H, W), dtype=np.float64)                    # (H, W)
+    pop = np.zeros((H, W), dtype=np.float64)                     # (H, W)
+    land = np.zeros((H, W, len(land_cols)), dtype=np.float64)    # (H, W, C)
+    np.add.at(area, (r, c), df["AREA_SUM"].to_numpy())
+    np.add.at(land, (r, c), df[land_cols].to_numpy())
+    np.add.at(pop, (r, c), (df["P_DEN"] * df["AREA_SUM"]).to_numpy())  # Total headcount = density * area
 
     valid = area > 0
-    land_use = np.divide(land, area[..., None], out=np.zeros_like(land), where=valid[..., None]).astype(np.float32)
+    land_use = np.divide(land, area[..., None], out=np.zeros_like(land), where=valid[..., None]).astype(np.float32)  # Ratio
     land_use_mask = land_use > 0
     land_use[~land_use_mask] = np.nan
 
-    pop_density = np.divide(pop, area, out=np.zeros_like(pop), where=valid).astype(np.float32)
+    pop_density = np.divide(pop, area, out=np.zeros_like(pop), where=valid).astype(np.float32)  # Area-weighted density
     pop_mask = pop_density > 0
     mean, std = zscore(pop_density, pop_mask)
 

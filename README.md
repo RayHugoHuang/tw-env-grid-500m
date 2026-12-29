@@ -7,7 +7,7 @@ Unified data pipelines building Taiwan meteorological, micro-sensor PM2.5, munic
 ```mermaid
 %%{init: {'themeVariables': {'fontSize': '18px'}, 'flowchart': {'nodeSpacing': 16, 'rankSpacing': 28, 'padding': 10, 'wrappingWidth': 600}}}%%
 flowchart LR
-    CWA["CWA/ (CODiS API + Open-Meteo)"] --> H1["CWA/output/cwa_grid_2021_2025.h5 (T, 7, 800, 400)"]
+    CWA["CWA/ (CODiS API + Open-Meteo)"] --> H1["CWA/output/cwa_grid_2021_2025.h5 (T, 5, 800, 400)"]
     AB["airbox/ (MOENV IoT PM2.5)"] --> H2["airbox/output/pm25_grid_2021_2025.h5 (T, 3, 800, 400)"]
     LEPB["LEPB/ (Municipal AQI Stations)"] --> H3["LEPB/output/external_2025.h5 (T, 26, 6)"]
     ST["static/ (SEGIS + TEDS13 + DSM)"] --> H4["static/output/{landuse_pop,TEDS13,dsm_500m}.h5"]
@@ -19,7 +19,7 @@ Every subproject follows the same standalone layout (`*.py` + metadata CSV in ro
 
 | Subproject | Domain | Primary Output | Data Shape |
 | :--- | :--- | :--- | :--- |
-| [`CWA/`](./CWA/README.md) | Hourly surface meteorology (7ch) + 72h NWP error profiling | `CWA/output/cwa_grid_2021_2025.h5` | `(T, 7, 800, 400)` |
+| [`CWA/`](./CWA/README.md) | Hourly surface meteorology (5ch default / 7ch optional) + 72h NWP error profiling | `CWA/output/cwa_grid_2021_2025.h5` | `(T, 5, 800, 400)` |
 | [`airbox/`](./airbox/README.md) | MOENV/Civil IoT micro-sensor PM2.5 (`mean, count, qc`) | `airbox/output/pm25_grid_2021_2025.h5` | `(T, 3, 800, 400)` |
 | [`LEPB/`](./LEPB/README.md) | 26 municipal EPB stations (Taipei, Taoyuan, Taichung, Kaohsiung) | `LEPB/output/external_2025.h5` | `(T, 26, 6)` |
 | [`static/`](./static/README.md) | Land use (9ch), population density, TEDS13 emissions (8ch), 500 m DSM | `static/output/{landuse_pop,TEDS13,dsm_500m}.h5` | `(800, 400, 9)` / `(800, 400, 8)` / `(800, 400)` |

@@ -17,7 +17,7 @@ flowchart TD
 
 | Script | Role | Key Config |
 | :--- | :--- | :--- |
-| `process_pm25.py` | Parses daily/monthly zip archives to hourly CSVs; exports `load_station_coords()` & `resample_hourly()` | `ProcessConfig` (`years`, `raw_root`, `output_root`) |
+| `process_pm25.py` | Parses daily/monthly zip archives to hourly CSVs; exports `load_station_coords()` & `resample_csv()` | `ProcessConfig` (`years`, `raw_root`, `output_root`) |
 | `get_iot.py` | Aggregates hourly CSVs into round-indexed 4D HDF5 grid (`[0, 500]` filter, dynamic P95 QC) | `GridIotConfig` (`csv_dir`, `output_h5`, `start_date`, `end_date`) |
 | `visualize_pm25.py` | Shared Cartopy map/video helpers (`setup_map_ax`, `render_video_frames`) + monthly MP4 renderer | `VisConfig` (`data_dir`, `output_dir`, `fps`) |
 | `validate_h5.py` | Inspects HDF5 metadata/QC (`inspect_h5`), renders CSV vs HDF5 MP4s; exports `plot_station_distribution()` helper | `ValidateConfig` (`h5_path`, `output_dir`, `station_fig`) |

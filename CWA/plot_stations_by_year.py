@@ -27,6 +27,7 @@ class StationMapConfig:
     dpi: int = 150                                               # Output image resolution
 
 CONFIG = StationMapConfig()
+# (stn_type, legend_label, hex_color, marker_size, alpha, zorder)
 TYPE_STYLES: Tuple[Tuple[str, str, str, int, float, int], ...] = (
     ("auto_C1", "Rain Gauge (auto_C1)", "#7f8c8d", 5, 0.55, 1),
     ("auto_C0", "Auto Weather (auto_C0)", "#1f77b4", 8, 0.75, 2),
@@ -35,18 +36,13 @@ TYPE_STYLES: Tuple[Tuple[str, str, str, int, float, int], ...] = (
     ("cwb", "CWA Manned (cwb)", "#d62728", 22, 0.95, 5),
 )
 
-def load_box_stations(cfg: StationMapConfig) -> pd.DataFrame:
-    """Load station metadata within the configured lat/lon bounding box."""
+def run(cfg: StationMapConfig = CONFIG) -> Path:
+    """Plot yearly active station maps by station type and save as a PNG."""
     cols = ["station_id", "stn_type", "lon", "lat"]
     meta = pd.read_parquet(cfg.parquet_dir / "station_meta.parquet", columns=cols).dropna(subset=["lon", "lat"])
     meta["station_id"] = meta["station_id"].astype(str).str.strip()
     meta = meta.drop_duplicates(subset=["station_id"]).set_index("station_id")
-    in_box = meta["lat"].between(cfg.lat_min, cfg.lat_max) & meta["lon"].between(cfg.lon_min, cfg.lon_max)
-    return meta.loc[in_box]
-
-def run(cfg: StationMapConfig = CONFIG) -> Path:
-    """Plot yearly active station maps by station type and save as a PNG."""
-    meta = load_box_stations(cfg)
+    meta = meta.loc[meta["lat"].between(cfg.lat_min, cfg.lat_max) & meta["lon"].between(cfg.lon_min, cfg.lon_max)]
     proj = ccrs.PlateCarree()
     extent = (cfg.lon_min, cfg.lon_max, cfg.lat_min, cfg.lat_max)
     n_yr = len(cfg.years)

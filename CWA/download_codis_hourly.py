@@ -94,7 +94,7 @@ def iter_months(start: date, end: date) -> Iterator[Tuple[date, date]]:
     """Yield inclusive (month_start, month_end) date ranges covering [start, end]."""
     cur = start
     while cur <= end:
-        nxt = (cur.replace(day=28) + timedelta(days=4)).replace(day=1)
+        nxt = (cur.replace(day=28) + timedelta(days=4)).replace(day=1)  # Jump safely to 1st of next month
         cur_end = min(nxt - timedelta(days=1), end)
         yield cur, cur_end
         cur = cur_end + timedelta(days=1)
@@ -114,8 +114,7 @@ def fetch_codis_types(cfg: Config) -> Dict[str, str]:
         for group in r.json().get("data", []):
             raw_type = str(group.get("stationAttribute", ""))
             for item in group.get("item", []):
-                sid = str(item.get("stationID", "")).strip()
-                if sid:
+                if sid := str(item.get("stationID", "")).strip():
                     mapping[sid] = norm_type(sid, raw_type)
         return mapping
     except requests.RequestException as exc:
@@ -166,20 +165,8 @@ def build_tasks(meta: pd.DataFrame, start: date, end: date, limit: Optional[int]
             tasks.append((sid, stype, yr, max(s, date(yr, 1, 1)), min(e, date(yr, 12, 31))))
     return tasks
 
-def clean_sentinels(df: pd.DataFrame) -> pd.DataFrame:
-    """Convert CODiS trace precipitation (-9.8 -> 0.0) and invalid negative sentinels to NaN."""
-    for col in df.columns:
-        if col == "timestamp" or is_str_col(col):
-            continue
-        s = pd.to_numeric(df[col], errors="coerce")
-        if col == "Precp":
-            s = s.mask(np.isclose(s, -9.8, atol=1e-6), 0.0)
-        invalid = s <= -50.0 if col.startswith(TEMP_PREFIXES) else s < 0.0
-        df[col] = s.mask(invalid, np.nan)
-    return df
-
 def parse_payload(payload: Dict[str, object], cfg: Config) -> pd.DataFrame:
-    """Flatten a CODiS hourly JSON payload into a normalized, cleaned DataFrame."""
+    """Flatten a CODiS hourly JSON payload into a normalized, sentinel-cleaned DataFrame."""
     entries = ((payload.get("data") or [{}])[0].get("dts") or [])
     if not entries:
         return pd.DataFrame()
@@ -198,10 +185,20 @@ def parse_payload(payload: Dict[str, object], cfg: Config) -> pd.DataFrame:
         df = df.loc[:, ["timestamp"] + [c for c in cfg.columns if c in df.columns]]
 
     ts = pd.to_datetime(df["timestamp"], errors="coerce")
-    is_2359 = (ts.dt.hour == 23) & (ts.dt.minute == 59)
+    is_2359 = (ts.dt.hour == 23) & (ts.dt.minute == 59)  # CODiS encodes 24:00 as 23:59 -> shift to next 00:00
     df["timestamp"] = ts.where(~is_2359, ts + pd.Timedelta(minutes=1))
     df = df[df["timestamp"].notna()].copy()
-    return clean_sentinels(df) if cfg.clean_values else df
+
+    if cfg.clean_values:
+        for col in df.columns:
+            if col == "timestamp" or is_str_col(col):
+                continue
+            s = pd.to_numeric(df[col], errors="coerce")
+            if col == "Precp":
+                s = s.mask(np.isclose(s, -9.8, atol=1e-6), 0.0)  # CODiS trace precipitation sentinel -> 0.0
+            invalid = s <= -50.0 if col.startswith(TEMP_PREFIXES) else s < 0.0  # Negative CODiS error codes -> NaN
+            df[col] = s.mask(invalid, np.nan)
+    return df
 
 def download_task(task: Tuple[str, str, int, date, date], cfg: Config) -> Tuple[str, List[Dict[str, object]]]:
     """Download one station-year of hourly observations and write it atomically to CSV."""
@@ -223,8 +220,7 @@ def download_task(task: Tuple[str, str, int, date, date], cfg: Config) -> Tuple[
         try:
             r = session.post(f"{CODIS_API}/station", data=req_data, timeout=cfg.timeout)
             r.raise_for_status()
-            frame = parse_payload(r.json(), cfg)
-            if not frame.empty:
+            if not (frame := parse_payload(r.json(), cfg)).empty:
                 frames.append(frame)
         except Exception as exc:
             fails.append({
@@ -273,6 +269,7 @@ def build_year_parquet(cfg: Config, year: int) -> Optional[Path]:
     schema = pa.schema(fields)
 
     pq_dir = cfg.output_dir / "parquet"
+    pq_dir.mkdir(parents=True, exist_ok=True)
     out = pq_dir / f"codis_hourly_{year}.parquet"
     tmp_out = out.with_suffix(".parquet.tmp")
 

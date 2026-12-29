@@ -3,14 +3,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, Tuple
 
 import numpy as np
 import pandas as pd
 from scipy.spatial import KDTree
 from tqdm import tqdm
 
-from build_grid_h5 import CHANNELS, compute_wind_uv, load_station_coords, to_km_xy
+from build_grid_h5 import ALL_CHANNELS, compute_wind_uv, load_station_coords, to_km_xy
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -32,61 +32,26 @@ class CVConfig:
 
 CONFIG = CVConfig()
 
-def evaluate_hour(
-    pts: np.ndarray,
-    vals: np.ndarray,
-    k_values: Tuple[int, ...],
-    s_values: Tuple[float, ...],
-    power: float,
-    stats: Dict[Tuple[int, float], List[float]],
-) -> None:
-    """Accumulate LOSO squared error and sample count for all (k, s) pairs."""
-    n = len(vals)
-    max_k = min(max(k_values), n - 1)
-    if max_k < 1:
-        return
-
-    # Query max_k + 1 neighbors and drop column 0 (self) for exact leave-one-station-out.
-    dists, idxs = KDTree(pts).query(pts, k=max_k + 1)
-    dists = dists[:, 1:]
-    nbr_vals = vals[idxs[:, 1:]]
-    d_pow = np.power(dists, power)
-
-    for s in s_values:
-        w_all = 1.0 / (d_pow + np.power(s, power) + 1e-6)
-        w_cum = np.cumsum(w_all, axis=1)
-        wv_cum = np.cumsum(w_all * nbr_vals, axis=1)
-        for k in k_values:
-            col_i = min(k, max_k) - 1
-            err = (wv_cum[:, col_i] / w_cum[:, col_i]) - vals
-            acc = stats[(k, s)]
-            acc[0] += float(np.dot(err, err))
-            acc[1] += n
-
 def run(cfg: CVConfig = CONFIG) -> pd.DataFrame:
     """Run LOSO-CV across sampled hourly snapshots and save RMSE summary CSV."""
     rng = np.random.default_rng(cfg.seed)
     cos_lat = float(np.cos(np.deg2rad(0.5 * (cfg.lat_min + cfg.lat_max))))
     coords = load_station_coords(cfg.parquet_dir)
-    in_box = (
-        coords["lat"].between(cfg.lat_min, cfg.lat_max)
-        & coords["lon"].between(cfg.lon_min, cfg.lon_max)
-    )
+    in_box = coords["lat"].between(cfg.lat_min, cfg.lat_max) & coords["lon"].between(cfg.lon_min, cfg.lon_max)
     coords = coords.loc[in_box]
     st_xy = {
         sid: xy
         for sid, xy in zip(coords.index, to_km_xy(coords["lat"].to_numpy(), coords["lon"].to_numpy(), cos_lat))
     }
 
-    # Accumulators: channel -> (k, s) -> [sum_sq_err, count]
-    accum: Dict[str, Dict[Tuple[int, float], List[float]]] = {
-        ch: {(k, s): [0.0, 0.0] for k in cfg.k_values for s in cfg.s_values}
-        for ch in CHANNELS
-    }
+    k_arr = np.asarray(cfg.k_values, dtype=np.int64)                        # (K,)
+    s_pows = np.power(cfg.s_values, cfg.idw_power) + 1e-6                   # (S,) smoothing denominator + eps
+    max_k_cfg = int(k_arr.max())
+    sse = {ch: np.zeros((len(k_arr), len(s_pows)), dtype=np.float64) for ch in ALL_CHANNELS}  # (K, S) per channel
+    cnt = {ch: 0 for ch in ALL_CHANNELS}
 
     for yr in cfg.years:
-        pq_path = cfg.parquet_dir / f"codis_hourly_{yr}.parquet"
-        if not pq_path.exists():
+        if not (pq_path := cfg.parquet_dir / f"codis_hourly_{yr}.parquet").exists():
             continue
         ts_all = pd.read_parquet(pq_path, columns=["timestamp"])["timestamp"].unique()
         n_pick = min(cfg.samples_per_year, len(ts_all))
@@ -98,28 +63,43 @@ def run(cfg: CVConfig = CONFIG) -> pd.DataFrame:
             df["U"], df["V"] = compute_wind_uv(df["WS"].to_numpy(np.float32), df["WD"].to_numpy(np.float32))
 
         for _, grp in tqdm(df.groupby("timestamp", sort=True), total=n_pick, desc=f"LOSO-CV {yr}", unit="hr"):
-            sids = grp["station_id"].to_numpy()
-            pts_all = np.array([st_xy[s] for s in sids], dtype=np.float64)
-            for ch in CHANNELS:
+            pts_all = np.array([st_xy[s] for s in grp["station_id"].to_numpy()], dtype=np.float64)  # (N_all, 2)
+            for ch in ALL_CHANNELS:
                 if ch not in grp.columns:
                     continue
-                vals = grp[ch].to_numpy(dtype=np.float64)
-                valid = ~np.isnan(vals)
-                if valid.sum() > 1:
-                    evaluate_hour(pts_all[valid], vals[valid], cfg.k_values, cfg.s_values, cfg.idw_power, accum[ch])
+                vals_all = grp[ch].to_numpy(dtype=np.float64)
+                valid = ~np.isnan(vals_all)
+                n = int(valid.sum())
+                if (max_k := min(max_k_cfg, n - 1)) < 1:
+                    continue
+
+                # Query max_k + 1 neighbors and drop column 0 (self) for exact leave-one-station-out.
+                pts, vals = pts_all[valid], vals_all[valid]
+                dists, idxs = KDTree(pts).query(pts, k=max_k + 1)
+                d_pow = np.power(dists[:, 1:], cfg.idw_power)               # (N, max_k)
+                nbr_vals = vals[idxs[:, 1:]]                                # (N, max_k)
+                k_cols = np.minimum(k_arr, max_k) - 1                       # (K,) 0-based cumsum index, clamped to max_k
+
+                ch_sse = sse[ch]
+                for s_i, s_pow in enumerate(s_pows):
+                    w_all = 1.0 / (d_pow + s_pow)                           # (N, max_k)
+                    w_cum = np.cumsum(w_all, axis=1)[:, k_cols]             # (N, K)
+                    wv_cum = np.cumsum(w_all * nbr_vals, axis=1)[:, k_cols] # (N, K)
+                    err = (wv_cum / w_cum) - vals[:, None]                  # (N, K)
+                    ch_sse[:, s_i] += np.einsum("nk,nk->k", err, err)       # Sum squared error per k
+                cnt[ch] += n
 
     rows = []
-    for k in cfg.k_values:
-        for s in cfg.s_values:
+    for k_i, k in enumerate(cfg.k_values):
+        for s_i, s in enumerate(cfg.s_values):
             row: Dict[str, object] = {"k": k, "s_km": s}
-            for ch in CHANNELS:
-                sse, cnt = accum[ch][(k, s)]
-                row[f"{ch}_RMSE"] = np.sqrt(sse / cnt) if cnt > 0 else np.nan
+            for ch in ALL_CHANNELS:
+                row[f"{ch}_RMSE"] = np.sqrt(sse[ch][k_i, s_i] / cnt[ch]) if cnt[ch] > 0 else np.nan
             rows.append(row)
 
     res = pd.DataFrame(rows)
     # Compute mean relative RMSE across all channels (1.0 = best possible per channel).
-    rel_cols = [res[f"{ch}_RMSE"] / res[f"{ch}_RMSE"].min() for ch in CHANNELS]
+    rel_cols = [res[f"{ch}_RMSE"] / res[f"{ch}_RMSE"].min() for ch in ALL_CHANNELS]
     res.insert(2, "mean_rel_RMSE", np.mean(rel_cols, axis=0))
     res = res.sort_values("mean_rel_RMSE").reset_index(drop=True)
 

@@ -13,23 +13,25 @@ from tqdm import tqdm
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+from build_grid_h5 import compute_wind_uv, load_station_coords
+
+BASE_DIR = Path(__file__).resolve().parent
 API_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
 CHANNEL_UNITS: Dict[str, str] = {
     "Tx": "°C", "RH": "%", "StnPres": "hPa", "U": "m/s", "V": "m/s", "Precp": "mm/h", "GloblRad": "MJ/m²",
 }
 CHANNELS: Tuple[str, ...] = tuple(CHANNEL_UNITS)
+# (cwa_channel, open_meteo_var, unit_scale)
 SCALAR_MAP: Tuple[Tuple[str, str, float], ...] = (
     ("Tx", "temperature_2m", 1.0),
     ("RH", "relative_humidity_2m", 1.0),
     ("StnPres", "surface_pressure", 1.0),
     ("Precp", "precipitation", 1.0),
-    ("GloblRad", "shortwave_radiation", 0.0036),
+    ("GloblRad", "shortwave_radiation", 0.0036),  # W/m^2 -> MJ/m^2 per hour (3600 / 1e6)
 )
 CORE_OBS_COLS: Tuple[str, ...] = tuple(c for c, _, _ in SCALAR_MAP) + ("WS", "WD")
 OM_RAW_VARS: Tuple[str, ...] = tuple(v for _, v, _ in SCALAR_MAP) + ("wind_speed_10m", "wind_direction_10m")
 DAY_SUFFIXES: Tuple[str, ...] = ("", "_previous_day1", "_previous_day2", "_previous_day3")
-
-BASE_DIR = Path(__file__).resolve().parent
 
 @dataclass(frozen=True)
 class ProfileConfig:
@@ -56,16 +58,9 @@ class ProfileConfig:
 
 CONFIG = ProfileConfig()
 
-def wind_uv(ws: np.ndarray, wd_deg: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Convert meteorological wind speed (m/s) and direction (deg) into (U, V) float32 components."""
-    ws_f, rad = np.asarray(ws, dtype=np.float64), np.deg2rad(np.asarray(wd_deg, dtype=np.float64))
-    return (-ws_f * np.sin(rad)).astype(np.float32), (-ws_f * np.cos(rad)).astype(np.float32)
-
 def select_stations(cfg: ProfileConfig) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Select n_stations spatially dispersed stations with high 7-channel coverage and return (stations, obs_df)."""
-    meta = pd.read_parquet(cfg.parquet_dir / "station_meta.parquet", columns=["station_id", "lat", "lon"])
-    meta["station_id"] = meta["station_id"].astype(str).str.strip()
-    meta = meta.dropna(subset=["lat", "lon"]).drop_duplicates(subset=["station_id"])
+    meta = load_station_coords(cfg.parquet_dir).reset_index()
     meta = meta[meta["lat"].between(cfg.lat_min, cfg.lat_max) & meta["lon"].between(cfg.lon_min, cfg.lon_max)]
 
     obs = pd.concat(
@@ -74,9 +69,8 @@ def select_stations(cfg: ProfileConfig) -> Tuple[pd.DataFrame, pd.DataFrame]:
         ignore_index=True,
     )
     obs["station_id"] = obs["station_id"].astype(str).str.strip()
-    cov = obs[obs["station_id"].isin(meta["station_id"])].groupby("station_id")[list(CORE_OBS_COLS)].apply(
-        lambda g: g.notna().mean()
-    ).min(axis=1)
+    obs_in = obs[obs["station_id"].isin(meta["station_id"])]
+    cov = obs_in[list(CORE_OBS_COLS)].notna().groupby(obs_in["station_id"]).mean().min(axis=1)
     eligible = (
         meta[meta["station_id"].isin(cov[cov >= cfg.min_coverage].index)]
         .assign(coverage=lambda d: d["station_id"].map(cov))
@@ -95,7 +89,7 @@ def select_stations(cfg: ProfileConfig) -> Tuple[pd.DataFrame, pd.DataFrame]:
 
     stations = eligible.iloc[chosen].reset_index(drop=True)
     obs = obs[obs["station_id"].isin(stations["station_id"])].copy()
-    obs["U"], obs["V"] = wind_uv(obs["WS"].to_numpy(), obs["WD"].to_numpy())
+    obs["U"], obs["V"] = compute_wind_uv(obs["WS"].to_numpy(np.float32), obs["WD"].to_numpy(np.float32))
     return stations, obs[["timestamp", "station_id", *CHANNELS]]
 
 def fetch_month_day_chunk(session: requests.Session, stations: pd.DataFrame, year: int, month: int,
@@ -132,12 +126,15 @@ def fetch_month_day_chunk(session: requests.Session, stations: pd.DataFrame, yea
             break
         if resp.status_code == 429:
             msg = resp.text[:200]
-            assert "Daily" not in msg and "Hourly" not in msg, f"Quota reached (re-run later to resume): {msg}"
+            if "Daily" in msg or "Hourly" in msg:
+                raise RuntimeError(f"Quota reached (re-run later to resume): {msg}")
             time.sleep(65.0 if "Minutely" in msg else min(30.0 * (attempt + 1), 120.0))
             continue
-        assert resp.status_code >= 500, f"HTTP {resp.status_code} ({start_date} d{day_offset}): {resp.text[:200]}"
+        if resp.status_code < 500:
+            raise RuntimeError(f"HTTP {resp.status_code} ({start_date} d{day_offset}): {resp.text[:200]}")
         time.sleep(5.0 * (attempt + 1))
-    assert payload is not None, f"Failed {start_date} d{day_offset} after {cfg.max_retries} retries"
+    if payload is None:
+        raise RuntimeError(f"Failed {start_date} d{day_offset} after {cfg.max_retries} retries")
 
     items = payload if isinstance(payload, list) else [payload]
     assert len(items) == len(stations), f"Expected {len(stations)} locations, got {len(items)}"
@@ -145,10 +142,12 @@ def fetch_month_day_chunk(session: requests.Session, stations: pd.DataFrame, yea
     for sid, item in zip(stations["station_id"], items):
         h = item["hourly"]
         t_utc = pd.to_datetime(h["time"])
-        u, v = wind_uv(h[f"wind_speed_10m{suf}"], h[f"wind_direction_10m{suf}"])
+        ws = np.asarray(h[f"wind_speed_10m{suf}"], dtype=np.float32)
+        wd = np.asarray(h[f"wind_direction_10m{suf}"], dtype=np.float32)
+        u, v = compute_wind_uv(ws, wd)
         rec = {
             "station_id": sid,
-            "timestamp": (t_utc + pd.Timedelta(hours=8)).to_numpy(),
+            "timestamp": (t_utc + pd.Timedelta(hours=8)).to_numpy(),  # UTC -> UTC+8 (Taiwan local time)
             "utc_hour": t_utc.hour.to_numpy(dtype=np.int16),
             "day_offset": np.int8(day_offset),
             "U": u,
@@ -166,7 +165,7 @@ def fetch_month_day_chunk(session: requests.Session, stations: pd.DataFrame, yea
 
 def compute_error_stats(obs_df: pd.DataFrame, fcst_df: pd.DataFrame, cfg: ProfileConfig) -> pd.DataFrame:
     """Compute per-channel error metrics (bias, MAE, RMSE, std, P10/P50/P90, AR(1) rho) for lead_h = 1..max_lead_h."""
-    lead_h = fcst_df["day_offset"].to_numpy(dtype=np.int32) * 24 + fcst_df["utc_hour"].to_numpy(dtype=np.int32)
+    lead_h = fcst_df["day_offset"].to_numpy(dtype=np.int32) * 24 + fcst_df["utc_hour"].to_numpy(dtype=np.int32)  # Hours from 00Z
     valid_h = (lead_h >= 1) & (lead_h <= cfg.max_lead_h)
     fcst = fcst_df.loc[valid_h].assign(lead_h=lead_h[valid_h])
     merged = pd.merge(fcst, obs_df, on=["station_id", "timestamp"], how="inner", suffixes=("_pred", "_obs"))
@@ -180,11 +179,11 @@ def compute_error_stats(obs_df: pd.DataFrame, fcst_df: pd.DataFrame, cfg: Profil
         obs = merged[f"{ch}_obs"].to_numpy(dtype=np.float32)
         err = pred - obs
         if ch == "GloblRad":
-            err = np.where((obs > cfg.globlrad_min_mj) | (pred > cfg.globlrad_min_mj), err, np.nan)
+            err = np.where((obs > cfg.globlrad_min_mj) | (pred > cfg.globlrad_min_mj), err, np.nan)  # Daytime only
         err_df[ch] = err
 
     err_df = err_df.sort_values(["station_id", "init_time", "lead_h"]).reset_index(drop=True)
-    same_run = (
+    same_run = (  # True when row continues the same (station, init_time) trajectory by +1h
         (err_df["station_id"] == err_df["station_id"].shift(1))
         & (err_df["init_time"] == err_df["init_time"].shift(1))
         & (err_df["lead_h"] == err_df["lead_h"].shift(1) + 1)
@@ -195,7 +194,7 @@ def compute_error_stats(obs_df: pd.DataFrame, fcst_df: pd.DataFrame, cfg: Profil
     rows = []
     for ch in CHANNELS:
         e_all = err_df[ch].to_numpy(dtype=np.float64)
-        p_all = np.where(same_run, np.r_[np.nan, e_all[:-1]], np.nan)
+        p_all = np.where(same_run, np.r_[np.nan, e_all[:-1]], np.nan)  # Lag-1 error for AR(1) rho
         for h, idx in h_indices:
             ev, pv = e_all[idx], p_all[idx]
             e = ev[~np.isnan(ev)]
@@ -219,7 +218,7 @@ def compute_error_stats(obs_df: pd.DataFrame, fcst_df: pd.DataFrame, cfg: Profil
     stats[num_cols] = stats[num_cols].round(5)
     return stats
 
-def plot_error_curves(stats: pd.DataFrame, out_png: Path, n_stations: int, years: Tuple[int, ...]) -> None:
+def plot_error_curves(stats: pd.DataFrame, n_stations: int, cfg: ProfileConfig) -> None:
     """Plot 72-hour forecast error growth (RMSE, MAE, P10-P90 abs diff band) for all 7 channels."""
     fig, axes = plt.subplots(2, 4, figsize=(15, 7.5), sharex=True)
     axes_flat = axes.ravel()
@@ -240,14 +239,14 @@ def plot_error_curves(stats: pd.DataFrame, out_png: Path, n_stations: int, years
 
     axes_flat[7].axis("off")
     axes_flat[7].legend(*axes_flat[0].get_legend_handles_labels(), loc="center", frameon=True, fontsize=10)
-    yr_str = f"{min(years)} - {max(years)}" if len(years) > 1 else str(years[0])
+    yr_str = f"{min(cfg.years)} - {max(cfg.years)}" if len(cfg.years) > 1 else str(cfg.years[0])
     fig.suptitle(f"72h Weather Forecast Error vs CWA Observations ({yr_str}, N={n_stations} stations)", fontsize=14)
     fig.tight_layout(rect=[0, 0, 1, 0.95])
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_png, dpi=200)
+    cfg.output_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(cfg.output_png, dpi=200)
     plt.close(fig)
 
-def run_profiling(cfg: ProfileConfig = CONFIG) -> pd.DataFrame:
+def run(cfg: ProfileConfig = CONFIG) -> pd.DataFrame:
     """Execute end-to-end station selection, batched Open-Meteo download, error computation, and plotting."""
     stations, obs_df = select_stations(cfg)
     tasks = [(y, m, d) for y in cfg.years for m in cfg.months for d in range(len(DAY_SUFFIXES))]
@@ -263,14 +262,16 @@ def run_profiling(cfg: ProfileConfig = CONFIG) -> pd.DataFrame:
 
     fcst_df = pd.concat(chunks, ignore_index=True)
     cfg.merged_parquet.parent.mkdir(parents=True, exist_ok=True)
-    fcst_df.to_parquet(cfg.merged_parquet, index=False)
+    tmp_pq = cfg.merged_parquet.with_suffix(".parquet.tmp")
+    fcst_df.to_parquet(tmp_pq, index=False)
+    tmp_pq.replace(cfg.merged_parquet)
 
     stats = compute_error_stats(obs_df, fcst_df, cfg)
     cfg.output_csv.parent.mkdir(parents=True, exist_ok=True)
     stats.to_csv(cfg.output_csv, index=False)
-    plot_error_curves(stats, cfg.output_png, len(stations), cfg.years)
+    plot_error_curves(stats, len(stations), cfg)
     print(f"Saved: {cfg.output_csv} ({len(stats)} rows), {cfg.output_png}, {cfg.merged_parquet}")
     return stats
 
 if __name__ == "__main__":
-    run_profiling(CONFIG)
+    run()
